@@ -92,12 +92,29 @@
   .toast button {
     background: none; border: 0; color: #86efac; font: inherit; font-weight: 600; cursor: pointer;
   }
+  .sync {
+    display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .25rem .75rem;
+    margin: -1.25rem 0 1.25rem; font-size: .875rem; color: #78716c; text-align: center;
+  }
+  .sync[hidden], .signout[hidden] { display: none; }
+  .sync.bad { color: #b91c1c; }
+  .sync button, .signout {
+    background: none; border: 0; padding: .5rem; font: inherit; color: #1c1917;
+    text-decoration: underline; cursor: pointer;
+  }
+  .sync button[hidden] { display: none; }
+  .signout { align-self: center; margin-top: 1rem; font-size: .875rem; color: #78716c; }
   svg { width: 1.25rem; height: 1.25rem; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header><h1>רשימת קניות</h1></header>
+
+  <div id="sync" class="sync" role="status" hidden>
+    <span id="syncText"></span>
+    <button id="syncBtn" type="button" hidden></button>
+  </div>
 
   <input id="search" class="field search" placeholder="חיפוש…" autocomplete="off">
 
@@ -110,6 +127,7 @@
 
   <ul id="list"></ul>
   <p id="empty" class="empty" hidden>אין פריטים</p>
+  <button id="signOut" class="signout" type="button" hidden></button>
 </div>
 
 <div id="toast" class="toast" hidden>
@@ -117,6 +135,7 @@
   <button id="undo" type="button">ביטול</button>
 </div>
 
+<script src="firebase-config.js"></script>
 <script>
 const STORAGE_KEY = 'shopping-list-v1';
 
@@ -182,9 +201,11 @@ list.addEventListener('click', e => {
   if (idx < 0) return;
   if (e.target.closest('.del')) {
     const [removed] = items.splice(idx, 1);
+    changed(removed.id);
     showUndo(removed, idx);
   } else {
     items[idx].on = !items[idx].on;
+    changed(items[idx].id);
     search.value = ''; // picking an item from a search goes back to the full list
   }
   save(); render();
@@ -200,8 +221,10 @@ $('addForm').addEventListener('submit', e => {
   const text = newItem.value.trim();
   if (!text) return;
   const existing = items.find(i => i.text === text);
-  if (existing) existing.on = true;
-  else items.push({ id: uid(), text, on: true });
+  const item = existing || { id: uid(), text };
+  item.on = true;
+  if (!existing) items.push(item);
+  changed(item.id);
   newItem.value = '';
   save(); render();
 });
@@ -220,12 +243,210 @@ function showUndo(item, idx) {
 $('undo').addEventListener('click', () => {
   if (!lastDeleted) return;
   items.splice(lastDeleted.idx, 0, lastDeleted.item);
+  changed(lastDeleted.item.id);
   lastDeleted = null;
   $('toast').hidden = true;
   save(); render();
 });
 
+// ---------- Sync between devices (Firebase) ----------
+// The list always lives in localStorage too, so the app opens and works offline.
+// Every change waits in sync.pending until the server confirms it.
+const SYNC_KEY = 'shopping-list-sync';
+const BACKUP_KEY = 'shopping-list-before-sync';
+const SDK = 'https://www.gstatic.com/firebasejs/13.5.1/';
+
+let sync = null;        // { uid, pending: { itemId: { item: {text, on} | null, v } } }
+try { sync = JSON.parse(localStorage.getItem(SYNC_KEY)); } catch (e) {}
+let fb = null;          // loaded SDK: { auth, db, A: auth module, F: firestore module }
+let user = null;
+let connected = false;  // the list on screen came from the server
+let stopListening = null;
+let sending = {};       // itemId -> version currently being sent
+
+function saveSync() {
+  try {
+    if (sync) localStorage.setItem(SYNC_KEY, JSON.stringify(sync));
+    else localStorage.removeItem(SYNC_KEY);
+  } catch (e) {}
+}
+
+// Call after any change to an item (add, mark, delete, undo).
+function changed(id) {
+  if (!sync) return;
+  const it = items.find(i => i.id === id);
+  sync.pending[id] = { item: it ? { text: it.text, on: it.on } : null, v: uid() };
+  saveSync();
+  sendPending();
+}
+
+const itemRef = id => fb.F.doc(fb.db, 'users', user.uid, 'items', id);
+
+function sendPending() {
+  if (stopListening) {
+    for (const [id, p] of Object.entries(sync.pending)) {
+      if (sending[id] === p.v) continue;
+      sending[id] = p.v;
+      (p.item ? fb.F.setDoc(itemRef(id), p.item) : fb.F.deleteDoc(itemRef(id))).then(() => {
+        if (sync && sync.pending[id] && sync.pending[id].v === p.v) { delete sync.pending[id]; saveSync(); }
+        if (sending[id] === p.v) delete sending[id];
+        showStatus();
+      }, syncFailed);
+    }
+  }
+  showStatus();
+}
+
+function setBar(text, btn, onClick, bad) {
+  $('sync').hidden = false;
+  $('sync').classList.toggle('bad', !!bad);
+  $('syncText').textContent = text;
+  $('syncBtn').hidden = !btn;
+  $('syncBtn').textContent = btn || '';
+  $('syncBtn').onclick = onClick || null;
+}
+
+function showStatus() {
+  if (!stopListening || !sync) return;
+  const n = Object.keys(sync.pending).length;
+  if (!connected || !navigator.onLine) setBar('אין חיבור' + (n ? ` · ${n} שינויים ממתינים` : ''));
+  else setBar(n ? 'שומר…' : 'מסונכרן');
+  $('signOut').hidden = n > 0; // signing out now would lose unsent changes
+}
+
+function stopSync() {
+  if (stopListening) stopListening();
+  stopListening = null; connected = false; sending = {};
+}
+
+function syncFailed(e) {
+  console.error('sync', e);
+  stopSync();
+  setBar(e && e.code === 'permission-denied'
+    ? 'אין הרשאה לרשימה. בדוק את החשבון ואת כללי האבטחה'
+    : 'הסנכרון נכשל. הרשימה שמורה במכשיר הזה', 'נסה שוב', () => connect(), true);
+}
+
+function listen() {
+  stopSync();
+  const { F, db } = fb;
+  stopListening = F.onSnapshot(
+    F.collection(db, 'users', user.uid, 'items'), { includeMetadataChanges: true },
+    snap => {
+      connected = !snap.metadata.fromCache;
+      if (connected) {
+        const next = new Map(snap.docs.map(d => [d.id, { id: d.id, text: d.data().text, on: d.data().on }]));
+        for (const [id, p] of Object.entries(sync.pending)) {
+          if (p.item) next.set(id, { id, ...p.item }); else next.delete(id);
+        }
+        const before = new Map(items.map(i => [i.id, i]));
+        const same = before.size === next.size && [...next.values()].every(i => {
+          const b = before.get(i.id);
+          return b && b.text === i.text && b.on === i.on;
+        });
+        if (!same) { items = [...next.values()]; save(); render(); }
+      }
+      showStatus();
+    }, syncFailed);
+  sendPending();
+}
+
+// Decide what to do for the signed-in user.
+async function connect() {
+  if (!user) return;
+  const who = user.uid;
+  $('signOut').hidden = false;
+  $('signOut').textContent = `התנתק (${user.email})`;
+  if (sync && sync.uid !== who) { sync = null; saveSync(); }
+  if (sync) return listen();
+  setBar('מתחבר…');
+  try {
+    const meta = await fb.F.getDocFromServer(fb.F.doc(fb.db, 'users', who));
+    if (!user || user.uid !== who) return;
+    if (meta.exists()) startFromCloud(); else offerUpload();
+  } catch (e) { syncFailed(e); }
+}
+
+function startFromCloud() {
+  try { localStorage.setItem(BACKUP_KEY, JSON.stringify(items)); } catch (e) {}
+  sync = { uid: user.uid, pending: {} };
+  saveSync();
+  listen();
+}
+
+function offerUpload() {
+  const on = items.filter(i => i.on).length;
+  setBar(`עוד אין רשימה בענן. להעלות את הרשימה מהמכשיר הזה? (${items.length} פריטים, ${on} מסומנים)`, 'העלה', upload);
+}
+
+async function upload() {
+  const { F, db } = fb, who = user.uid;
+  const sent = items.map(i => ({ ...i }));
+  setBar('מעלה…');
+  try {
+    const uploaded = await F.runTransaction(db, async t => {
+      const meta = F.doc(db, 'users', who);
+      if ((await t.get(meta)).exists()) return false; // another device got there first
+      t.set(meta, { createdAt: F.serverTimestamp() });
+      for (const i of sent) t.set(itemRef(i.id), { text: i.text, on: i.on });
+      return true;
+    });
+    if (!user || user.uid !== who) return;
+    if (!uploaded) return startFromCloud();
+    sync = { uid: who, pending: {} };
+    saveSync();
+    listen();
+    // Anything changed while the upload was running
+    const now = new Map(items.map(i => [i.id, i])), old = new Map(sent.map(i => [i.id, i]));
+    for (const id of new Set([...now.keys(), ...old.keys()])) {
+      const a = now.get(id), b = old.get(id);
+      if (!a || !b || a.on !== b.on) changed(id);
+    }
+  } catch (e) { syncFailed(e); }
+}
+
+function signIn() {
+  const provider = new fb.A.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  fb.A.signInWithPopup(fb.auth, provider).catch(e => {
+    if (/popup-closed|cancelled-popup/.test(e.code)) return;
+    console.error('sign in', e);
+    setBar(`ההתחברות נכשלה (${e.code})`, 'נסה שוב', signIn, true);
+  });
+}
+
+$('signOut').addEventListener('click', () => {
+  stopSync();
+  sync = null; saveSync();
+  fb.A.signOut(fb.auth);
+});
+
+async function startFirebase() {
+  if (fb || !window.FIREBASE_CONFIG) return;
+  try {
+    const [app, A, F] = await Promise.all(
+      ['app', 'auth', 'firestore'].map(m => import(`${SDK}firebase-${m}.js`)));
+    if (fb) return;
+    const a = app.initializeApp(window.FIREBASE_CONFIG);
+    fb = { A, F, auth: A.getAuth(a), db: F.getFirestore(a) };
+  } catch (e) {
+    console.error('firebase', e);
+    setBar('אין חיבור לסנכרון. הרשימה שמורה במכשיר הזה', 'נסה שוב', () => location.reload(), true);
+    return;
+  }
+  fb.A.onAuthStateChanged(fb.auth, u => {
+    user = u;
+    if (u) return connect();
+    stopSync();
+    $('signOut').hidden = true;
+    setBar(sync ? 'צריך להתחבר מחדש כדי לסנכרן' : '', sync ? 'התחבר' : 'התחבר לסנכרון', signIn);
+  });
+}
+addEventListener('online', showStatus);
+addEventListener('offline', showStatus);
+
 render();
+startFirebase();
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
